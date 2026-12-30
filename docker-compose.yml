@@ -1,0 +1,45 @@
+services:
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    container_name: pantrychef-jaeger
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+    ports:
+      - "16686:16686" # Jaeger Trace UI
+      - "4318:4318"   # OTLP HTTP receiver
+
+  pantrychef-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pantrychef-api
+    environment:
+      PANTRYCHEF_MODEL: "${PANTRYCHEF_MODEL:-synthetic}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      PANTRYCHEF_SESSION_BACKEND: "sqlite"
+      PANTRYCHEF_OTEL_EXPORTER: "otlp"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318/v1/traces"
+      OTEL_SERVICE_NAME: "pantrychef-api"
+    ports:
+      - "8080:8080"
+    depends_on:
+      - jaeger
+
+  pantrychef-a2a:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: pantrychef-a2a
+    command: ["uvicorn", "pantrychef_agent.a2a_server:a2a_app", "--host", "0.0.0.0", "--port", "8081"]
+    environment:
+      PANTRYCHEF_MODEL: "${PANTRYCHEF_MODEL:-synthetic}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      PANTRYCHEF_SESSION_BACKEND: "memory"
+      PANTRYCHEF_PUBLIC_URL: "http://localhost:8081"
+      PANTRYCHEF_OTEL_EXPORTER: "otlp"
+      OTEL_EXPORTER_OTLP_ENDPOINT: "http://jaeger:4318/v1/traces"
+      OTEL_SERVICE_NAME: "pantrychef-a2a"
+    ports:
+      - "8081:8081"
+    depends_on:
+      - jaeger

@@ -1,0 +1,7 @@
+# Copy to terraform.tfvars locally (never commit terraform.tfvars)
+project_id      = "your-gcp-project-id"
+region          = "us-central1"
+service_name    = "pantrychef-adk-agent"
+container_image = "us-central1-docker.pkg.dev/your-gcp-project-id/pantrychef/pantrychef-adk-agent:latest"
+model_name      = "gemini-2.5-flash"
+max_instances   = 5

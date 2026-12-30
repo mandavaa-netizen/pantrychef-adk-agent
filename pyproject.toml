@@ -1,0 +1,89 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pantrychef-adk-agent"
+version = "0.1.0"
+description = "Synthetic multi-agent meal planning, nutrition, and grocery optimization concierge built with Google ADK, A2A protocol, and OpenTelemetry."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "PantryChef ADK Contributors" },
+]
+keywords = ["google-adk", "a2a", "ai-agents", "multi-agent", "opentelemetry", "concierge"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+]
+dependencies = [
+    "google-adk[a2a,db]>=2.17.0,<3.0.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.6.0",
+    "python-dotenv>=1.0.1",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.34.0",
+    "aiosqlite>=0.20.0",
+    "opentelemetry-api>=1.30.0",
+    "opentelemetry-sdk>=1.30.0",
+    "opentelemetry-exporter-otlp-proto-http>=1.30.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+    "pytest-cov>=6.0.0",
+    "httpx>=0.28.0",
+    "ruff>=0.9.0",
+    "mypy>=1.14.0",
+    "types-PyYAML>=6.0.0",
+]
+
+[project.scripts]
+pantrychef = "pantrychef_agent.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pantrychef_agent"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+exclude = [".venv", ".git", "__pycache__", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pantrychef_agent"]
+
+[tool.mypy]
+python_version = "3.12"
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+ignore_missing_imports = true
+exclude = ["^\\.venv/", "^deploy/"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+    "integration: end-to-end multi-agent runner tests",
+    "eval: trajectory and policy evaluation checks",
+]
+
+[tool.coverage.run]
+source = ["pantrychef_agent"]
+omit = ["pantrychef_agent/cli.py"]
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 80

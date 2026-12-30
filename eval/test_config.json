@@ -1,0 +1,11 @@
+{
+  "criteria": {
+    "tool_trajectory_avg_score": 0.9,
+    "response_match_score": 0.75
+  },
+  "synthetic_harness": {
+    "min_pass_rate": 1.0,
+    "require_zero_allergen_violations": true,
+    "require_budget_compliance": true
+  }
+}

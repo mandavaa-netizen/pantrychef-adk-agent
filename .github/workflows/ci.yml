@@ -1,0 +1,120 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality-and-tests:
+    name: Lint, Typecheck, Tests & Trajectory Evals
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install dependencies
+        run: |
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e ".[dev]"
+
+      - name: Ruff lint & format check
+        run: |
+          .venv/bin/ruff check pantrychef_agent tests eval deploy
+          .venv/bin/ruff format --check pantrychef_agent tests eval deploy
+
+      - name: Mypy static type check
+        run: .venv/bin/mypy pantrychef_agent
+
+      - name: Pytest unit, integration & A2A tests with coverage
+        run: .venv/bin/pytest --cov=pantrychef_agent --cov-report=xml --cov-report=term-missing
+
+      - name: Deterministic trajectory & policy evaluation gate
+        run: .venv/bin/python eval/run_eval.py --model synthetic --output eval_scorecard.json
+
+      - name: Upload evaluation scorecard artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: eval-scorecard
+          path: eval_scorecard.json
+          retention-days: 14
+
+  security-hygiene:
+    name: Public Repository Secret & Synthetic Hygiene Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Scan for accidental API keys or private keys
+        run: |
+          if grep -rnE "AIza[0-9A-Za-z_-]{30,}|gh[pousr]_[0-9A-Za-z]{30,}|sk-[0-9A-Za-z]{30,}|BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" \
+            pantrychef_agent tests eval deploy .github README.md ARCHITECTURE.md; then
+            echo "ERROR: Potential credential pattern detected!"
+            exit 1
+          fi
+          echo "No credential patterns found."
+
+      - name: Verify .env is not committed
+        run: |
+          if git ls-files --error-unmatch .env >/dev/null 2>&1; then
+            echo "ERROR: .env file must never be committed!"
+            exit 1
+          fi
+          echo ".env hygiene verified."
+
+  docker-build:
+    name: Verify Multi-Stage Docker Build
+    runs-on: ubuntu-latest
+    needs: [quality-and-tests]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build container image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          load: true
+          tags: pantrychef-adk-agent:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test container healthcheck in synthetic mode
+        run: |
+          docker run -d --name pantrychef-smoke -p 8080:8080 \
+            -e PANTRYCHEF_MODEL=synthetic \
+            -e PANTRYCHEF_SESSION_BACKEND=memory \
+            pantrychef-adk-agent:ci
+          for i in $(seq 1 15); do
+            if curl -fsS http://127.0.0.1:8080/healthz; then
+              echo ""
+              docker stop pantrychef-smoke && docker rm pantrychef-smoke
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs pantrychef-smoke
+          docker rm -f pantrychef-smoke
+          exit 1

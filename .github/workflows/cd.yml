@@ -1,0 +1,91 @@
+name: CD (Cloud Run & Vertex AI Agent Engine)
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "Deployment target"
+        required: true
+        default: "cloud-run"
+        type: choice
+        options:
+          - cloud-run
+          - agent-engine
+      environment:
+        description: "Target environment"
+        required: true
+        default: "staging"
+        type: choice
+        options:
+          - staging
+          - production
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  deploy:
+    name: Deploy PantryChef (${{ inputs.target || 'cloud-run' }})
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment || 'staging' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check deployment secrets configured
+        id: check_vars
+        run: |
+          if [ -z "${{ vars.GCP_PROJECT_ID }}" ] || [ -z "${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "Skipping cloud deployment: set GCP_PROJECT_ID repository variable and GCP_WORKLOAD_IDENTITY_PROVIDER / GCP_SERVICE_ACCOUNT secrets to enable."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Authenticate to Google Cloud via Workload Identity Federation
+        if: steps.check_vars.outputs.configured == 'true'
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up Cloud SDK
+        if: steps.check_vars.outputs.configured == 'true'
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push container image to Artifact Registry
+        if: steps.check_vars.outputs.configured == 'true' && (inputs.target == 'cloud-run' || github.event_name == 'push')
+        run: |
+          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          IMAGE="${REGION}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/pantrychef/pantrychef-adk-agent:${{ github.sha }}"
+          gcloud auth configure-docker "${REGION}-docker.pkg.dev" --quiet
+          docker build -t "${IMAGE}" .
+          docker push "${IMAGE}"
+          echo "IMAGE=${IMAGE}" >> "$GITHUB_ENV"
+
+      - name: Deploy to Cloud Run
+        if: steps.check_vars.outputs.configured == 'true' && (inputs.target == 'cloud-run' || github.event_name == 'push')
+        run: |
+          REGION="${{ vars.GCP_REGION || 'us-central1' }}"
+          gcloud run deploy pantrychef-adk-agent \
+            --image "${IMAGE}" \
+            --region "${REGION}" \
+            --platform managed \
+            --port 8080 \
+            --set-env-vars "GOOGLE_GENAI_USE_VERTEXAI=TRUE,GOOGLE_CLOUD_PROJECT=${{ vars.GCP_PROJECT_ID }},GOOGLE_CLOUD_LOCATION=${REGION},PANTRYCHEF_OTEL_EXPORTER=jsonl" \
+            --no-allow-unauthenticated
+
+      - name: Deploy to Vertex AI Agent Engine
+        if: steps.check_vars.outputs.configured == 'true' && inputs.target == 'agent-engine'
+        run: |
+          pip install uv
+          uv venv .venv --python 3.12
+          uv pip install --python .venv/bin/python -e . "google-cloud-aiplatform[adk,agent_engines]>=1.90.0"
+          GOOGLE_CLOUD_PROJECT="${{ vars.GCP_PROJECT_ID }}" \
+          GOOGLE_CLOUD_LOCATION="${{ vars.GCP_REGION || 'us-central1' }}" \
+          STAGING_BUCKET="${{ vars.AGENT_ENGINE_STAGING_BUCKET }}" \
+          .venv/bin/python deploy/deploy_agent_engine.py
