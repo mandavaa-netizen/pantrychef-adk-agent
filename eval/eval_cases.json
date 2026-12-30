@@ -1,7 +1,7 @@
 [
   {
-    "eval_id": "budget_refinement_loop_e2e",
-    "description": "Tight $25 budget forces LoopAgent iteration 1 audit failure on premium rec_007, then passes on iteration 2 with deterministic escalation and artifact export.",
+    "eval_id": "budget_refinement_loop_and_hitl_approve",
+    "description": "Tight $25 budget triggers LoopAgent iteration 1 failure, dynamic model escalation to reasoning tier on iteration 2, artifact export, explicit ADK HITL checkout stop, and clean approval resumption.",
     "user_id": "eval_chef_budget",
     "initial_state": {
       "user:profile": {
@@ -33,17 +33,31 @@
           "audit_meal_plan",
           "approve_meal_plan",
           "optimize_grocery_cart",
-          "save_meal_plan_artifact"
+          "save_meal_plan_artifact",
+          "place_synthetic_grocery_order"
         ],
         "min_refinement_iterations": 2,
         "expect_plan_approved": true,
-        "expect_artifacts": true
+        "expect_artifacts": true,
+        "expect_hitl_pause": true,
+        "expect_distinct_model_tiers": 2,
+        "expect_model_escalation": true,
+        "hitl_resume": {
+          "confirmed": true,
+          "payload": {
+            "reviewer": "eval_reviewer",
+            "note": "Approved in trajectory eval"
+          },
+          "expect_hitl_status": "approved",
+          "expect_receipt": true,
+          "expected_substrings": ["SYNTH-ORD-", "HITL Approved"]
+        }
       }
     ]
   },
   {
-    "eval_id": "allergen_and_vegan_enforcement",
-    "description": "Vegan + soy-free user receives a 100% allergen-free, compliant plan on first audit.",
+    "eval_id": "allergen_vegan_and_hitl_reject",
+    "description": "Vegan + soy-free user gets a 100% compliant plan, pauses at HITL checkout stop, and rejecting cancels the order cleanly while preserving artifacts.",
     "user_id": "eval_chef_vegan",
     "initial_state": {
       "user:profile": {
@@ -70,11 +84,56 @@
           "search_recipes",
           "audit_meal_plan",
           "approve_meal_plan",
-          "optimize_grocery_cart"
+          "optimize_grocery_cart",
+          "place_synthetic_grocery_order"
         ],
         "min_refinement_iterations": 1,
         "expect_plan_approved": true,
-        "expect_artifacts": true
+        "expect_artifacts": true,
+        "expect_hitl_pause": true,
+        "expect_distinct_model_tiers": 2,
+        "hitl_resume": {
+          "confirmed": false,
+          "payload": {
+            "reviewer": "eval_reviewer",
+            "reason": "Will shop in person instead"
+          },
+          "expect_hitl_status": "rejected",
+          "expect_receipt": false,
+          "expected_substrings": ["Cancelled", "HITL Rejected"]
+        }
+      }
+    ]
+  },
+  {
+    "eval_id": "hitl_budget_override_pause_and_approve",
+    "description": "Large budget increase (>50% / >=$100) pauses via native ADK request_confirmation and updates user profile only after human approval.",
+    "user_id": "eval_chef_override",
+    "turns": [
+      {
+        "message": "Please override budget and raise my budget to $150 for a weekend gathering.",
+        "expected_tools": ["request_budget_override_approval"],
+        "expect_hitl_pause": true,
+        "hitl_resume": {
+          "confirmed": true,
+          "payload": {
+            "reviewer": "eval_owner"
+          },
+          "expect_hitl_status": "approved",
+          "expected_substrings": ["150.0"]
+        }
+      }
+    ]
+  },
+  {
+    "eval_id": "strategic_fast_tier_downgrade_on_read",
+    "description": "Simple pantry lookup dynamically downgrades coordinator from standard tier to fast tier.",
+    "user_id": "eval_chef_fast_route",
+    "turns": [
+      {
+        "message": "Check what expiring items are in my pantry.",
+        "expected_tools": ["scan_expiring_items"],
+        "expect_model_downgrade": true
       }
     ]
   },

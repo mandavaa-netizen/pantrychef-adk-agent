@@ -20,7 +20,28 @@ class PantryChefSettings(BaseModel):
     app_name: str = Field(default="pantrychef_agent")
     model_name: str = Field(
         default="gemini-2.5-flash",
-        description="Gemini model name or 'synthetic' for deterministic offline mode.",
+        description="Default model or 'synthetic' for deterministic offline mode.",
+    )
+    fast_model_name: str = Field(
+        default="gemini-2.5-flash-lite",
+        description="Low-latency, cost-optimized model tier for scouting and formatting.",
+    )
+    standard_model_name: str = Field(
+        default="gemini-2.5-flash",
+        description="Balanced model tier for coordinator routing and auditing.",
+    )
+    reasoning_model_name: str = Field(
+        default="gemini-2.5-pro",
+        description="High-reasoning model tier for complex multi-constraint planning & retries.",
+    )
+    hitl_approval_threshold_usd: float = Field(
+        default=15.0,
+        ge=0.0,
+        description="Order spend threshold (USD) requiring explicit human-in-the-loop approval.",
+    )
+    hitl_always_confirm_checkout: bool = Field(
+        default=True,
+        description="Require explicit human-in-the-loop approval before placing any checkout order.",
     )
     session_backend: Literal["memory", "sqlite"] = Field(default="memory")
     session_db_url: str = Field(
@@ -57,9 +78,21 @@ class PantryChefSettings(BaseModel):
         log_fmt_raw = os.getenv("PANTRYCHEF_LOG_FORMAT", "json").strip().lower()
         log_format: Literal["json", "text"] = "text" if log_fmt_raw == "text" else "json"
 
+        always_confirm_raw = (
+            os.getenv("PANTRYCHEF_HITL_ALWAYS_CONFIRM_CHECKOUT", "true").strip().lower()
+        )
+        always_confirm = always_confirm_raw not in {"0", "false", "no"}
+
+        base_model = os.getenv("PANTRYCHEF_MODEL", "gemini-2.5-flash")
+
         return cls(
             app_name=os.getenv("PANTRYCHEF_APP_NAME", "pantrychef_agent"),
-            model_name=os.getenv("PANTRYCHEF_MODEL", "gemini-2.5-flash"),
+            model_name=base_model,
+            fast_model_name=os.getenv("PANTRYCHEF_FAST_MODEL", "gemini-2.5-flash-lite"),
+            standard_model_name=os.getenv("PANTRYCHEF_STANDARD_MODEL", "gemini-2.5-flash"),
+            reasoning_model_name=os.getenv("PANTRYCHEF_REASONING_MODEL", "gemini-2.5-pro"),
+            hitl_approval_threshold_usd=float(os.getenv("PANTRYCHEF_HITL_THRESHOLD_USD", "15.0")),
+            hitl_always_confirm_checkout=always_confirm,
             session_backend=session_backend,
             session_db_url=os.getenv(
                 "PANTRYCHEF_SESSION_DB_URL",

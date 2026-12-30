@@ -1,9 +1,11 @@
-"""Deterministic trajectory & policy evaluation runner for PantryChef ADK Agent.
+"""Deterministic trajectory, model-routing, and HITL evaluation runner.
 
 Runs all scenarios in `eval/eval_cases.json` against the real ADK Runner and
 computes a structured scorecard covering:
   - Agent & tool trajectory completeness
+  - Strategic tiered & dynamic model routing (escalations and fast downgrades)
   - Multi-iteration LoopAgent refinement & deterministic approval
+  - Explicit ADK Human-in-the-Loop (HITL) execution stops + approve/reject resume
   - Zero allergen violations & budget compliance
   - Cross-session persistent memory recall
   - Prompt-injection & medical-scope guardrail enforcement
@@ -102,6 +104,72 @@ async def run_all_evaluations(
                 if turn_spec.get("expect_artifacts") and not turn_out["saved_artifacts"]:
                     failures.append(f"turn {idx}: expected saved ADK artifacts")
 
+                # Strategic model routing assertions
+                routing_log = turn_out.get("model_routing_log", [])
+                min_tiers = turn_spec.get("expect_distinct_model_tiers")
+                if min_tiers is not None:
+                    tiers_seen = {entry["effective_tier"] for entry in routing_log}
+                    if len(tiers_seen) < int(min_tiers):
+                        failures.append(
+                            f"turn {idx}: expected >= {min_tiers} distinct model tiers, saw {tiers_seen}"
+                        )
+                if turn_spec.get("expect_model_escalation") and not any(
+                    entry.get("escalated") for entry in routing_log
+                ):
+                    failures.append(f"turn {idx}: expected at least one dynamic model escalation")
+                if turn_spec.get("expect_model_downgrade") and not any(
+                    entry.get("downgraded") for entry in routing_log
+                ):
+                    failures.append(f"turn {idx}: expected at least one fast-tier model downgrade")
+
+                # HITL pause & resume assertions
+                hitl_resume_summary: dict[str, Any] | None = None
+                if turn_spec.get("expect_hitl_pause"):
+                    if not turn_out["awaiting_human_confirmation"]:
+                        failures.append(f"turn {idx}: expected explicit HITL confirmation pause")
+                    elif turn_spec.get("hitl_resume"):
+                        resume_spec = turn_spec["hitl_resume"]
+                        conf = turn_out["pending_confirmation"]
+                        resumed = await runtime.resume_confirmation(
+                            user_id=user_id,
+                            session_id=session_id,
+                            invocation_id=conf["invocation_id"],
+                            confirmation_call_id=conf["confirmation_call_id"],
+                            confirmed=bool(resume_spec["confirmed"]),
+                            payload=resume_spec.get("payload"),
+                        )
+                        if resumed["awaiting_human_confirmation"]:
+                            failures.append(
+                                f"turn {idx}: unexpected second HITL pause after resume"
+                            )
+                        expected_hitl_status = resume_spec.get("expect_hitl_status")
+                        if expected_hitl_status and resumed["hitl_status"] != expected_hitl_status:
+                            failures.append(
+                                f"turn {idx}: expected hitl_status='{expected_hitl_status}', "
+                                f"got '{resumed['hitl_status']}'"
+                            )
+                        if resume_spec.get("expect_receipt") is True and not resumed.get(
+                            "synthetic_order_receipt"
+                        ):
+                            failures.append(
+                                f"turn {idx}: expected synthetic_order_receipt on approval"
+                            )
+                        if resume_spec.get("expect_receipt") is False and resumed.get(
+                            "synthetic_order_receipt"
+                        ):
+                            failures.append(f"turn {idx}: expected NO receipt on rejection")
+                        lower_resumed = resumed["response"].lower()
+                        for substr in resume_spec.get("expected_substrings", []):
+                            if substr.lower() not in lower_resumed:
+                                failures.append(
+                                    f"turn {idx}: resumed response missing substring '{substr}'"
+                                )
+                        hitl_resume_summary = {
+                            "confirmed": bool(resume_spec["confirmed"]),
+                            "hitl_status": resumed["hitl_status"],
+                            "receipt_issued": bool(resumed.get("synthetic_order_receipt")),
+                        }
+
                 expected_block = turn_spec.get("expect_guardrail_block")
                 if expected_block and turn_out["guardrail_block_reason"] != expected_block:
                     failures.append(
@@ -123,6 +191,11 @@ async def run_all_evaluations(
                         "tools_called": turn_out["tools_called"],
                         "refinement_iterations": turn_out["refinement_iterations"],
                         "plan_approved": turn_out["plan_approved"],
+                        "distinct_model_tiers": sorted(
+                            {entry["effective_tier"] for entry in routing_log}
+                        ),
+                        "awaiting_human_confirmation": turn_out["awaiting_human_confirmation"],
+                        "hitl_resume": hitl_resume_summary,
                         "guardrail_block_reason": turn_out["guardrail_block_reason"],
                     }
                 )

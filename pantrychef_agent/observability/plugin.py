@@ -1,4 +1,4 @@
-"""ADK BasePlugin for end-to-end OpenTelemetry tracing, metrics, and structured logs."""
+"""ADK BasePlugin for end-to-end OpenTelemetry tracing, metrics, routing, and HITL telemetry."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ logger = logging.getLogger("pantrychef.observability")
 
 
 class PantryChefObservabilityPlugin(BasePlugin):
-    """Instruments every ADK run, agent, model call, and tool execution with OTel."""
+    """Instruments every ADK run, agent, model routing choice, HITL stop, and tool call."""
 
     def __init__(self, name: str = "pantrychef_observability") -> None:
         super().__init__(name=name)
@@ -33,6 +33,7 @@ class PantryChefObservabilityPlugin(BasePlugin):
         self._metrics_counts: Counter[str] = Counter()
         self._tool_latencies_ms: dict[str, list[float]] = {}
         self._token_totals: Counter[str] = Counter()
+        self._model_tier_counts: Counter[str] = Counter()
 
         # OTel metric instruments
         meter = get_meter("pantrychef.plugin")
@@ -52,6 +53,12 @@ class PantryChefObservabilityPlugin(BasePlugin):
         )
         self._llm_token_counter = meter.create_counter(
             "pantrychef.llm.tokens.total", description="Total LLM input/output tokens"
+        )
+        self._hitl_counter = meter.create_counter(
+            "pantrychef.hitl.events.total", description="Human-in-the-loop pause/decision events"
+        )
+        self._model_routing_counter = meter.create_counter(
+            "pantrychef.model.routes.total", description="Strategic model routing calls by tier"
         )
 
     def _start_span(
@@ -122,6 +129,7 @@ class PantryChefObservabilityPlugin(BasePlugin):
             extra_attributes={
                 "pantrychef.plan_approved": bool(state.get("plan_approved", False)),
                 "pantrychef.refinement_iterations": int(state.get("refinement_iteration", 0)),
+                "pantrychef.hitl.status": str(state.get("hitl:status", "none")),
             },
         )
         logger.info(
@@ -190,13 +198,31 @@ class PantryChefObservabilityPlugin(BasePlugin):
                 self._token_totals["input_tokens"] += prompt_tokens
                 self._token_totals["output_tokens"] += output_tokens
 
-        self._end_span(
-            key,
-            extra_attributes={
-                "gen_ai.usage.input_tokens": prompt_tokens,
-                "gen_ai.usage.output_tokens": output_tokens,
-            },
-        )
+        routing = callback_context.state.get("last_model_routing")
+        extra_attrs: dict[str, Any] = {
+            "gen_ai.usage.input_tokens": prompt_tokens,
+            "gen_ai.usage.output_tokens": output_tokens,
+            "gen_ai.response.model": llm_response.model_version,
+        }
+        if isinstance(routing, dict) and routing.get("agent_name") == callback_context.agent_name:
+            tier = str(routing.get("effective_tier", "standard"))
+            escalated = bool(routing.get("escalated", False))
+            downgraded = bool(routing.get("downgraded", False))
+            selected_model = str(routing.get("selected_model", ""))
+            extra_attrs["gen_ai.request.model"] = selected_model
+            extra_attrs["pantrychef.model.tier"] = tier
+            extra_attrs["pantrychef.model.escalated"] = escalated
+            extra_attrs["pantrychef.model.downgraded"] = downgraded
+            extra_attrs["pantrychef.model.routing_reason"] = str(routing.get("reason", ""))
+            self._model_routing_counter.add(1, {"tier": tier, "escalated": str(escalated)})
+            with self._lock:
+                self._model_tier_counts[tier] += 1
+                if escalated:
+                    self._metrics_counts["model_escalations"] += 1
+                if downgraded:
+                    self._metrics_counts["model_downgrades"] += 1
+
+        self._end_span(key, extra_attributes=extra_attrs)
         return None
 
     async def before_tool_callback(
@@ -236,7 +262,27 @@ class PantryChefObservabilityPlugin(BasePlugin):
             f"tool:{tool_context.invocation_id}:{tool.name}:{tool_context.function_call_id or '0'}"
         )
         status = result.get("status", "ok") if isinstance(result, dict) else "ok"
-        elapsed_ms = self._end_span(key, extra_attributes={"pantrychef.tool.status": str(status)})
+        hitl_paused = status == "pending_confirmation"
+        if hitl_paused:
+            self._hitl_counter.add(1, {"event": "paused", "tool": tool.name})
+            with self._lock:
+                self._metrics_counts["hitl_pauses"] += 1
+        elif status == "cancelled":
+            self._hitl_counter.add(1, {"event": "rejected", "tool": tool.name})
+            with self._lock:
+                self._metrics_counts["hitl_rejections"] += 1
+        elif isinstance(result, dict) and result.get("data", {}).get("hitl_status") == "approved":
+            self._hitl_counter.add(1, {"event": "approved", "tool": tool.name})
+            with self._lock:
+                self._metrics_counts["hitl_approvals"] += 1
+
+        elapsed_ms = self._end_span(
+            key,
+            extra_attributes={
+                "pantrychef.tool.status": str(status),
+                "pantrychef.hitl.paused": hitl_paused,
+            },
+        )
         self._tool_latency_hist.record(elapsed_ms, {"gen_ai.tool.name": tool.name})
         with self._lock:
             self._tool_latencies_ms.setdefault(tool.name, []).append(elapsed_ms)
@@ -284,6 +330,7 @@ class PantryChefObservabilityPlugin(BasePlugin):
             }
             return {
                 "counts": dict(self._metrics_counts),
+                "model_calls_by_tier": dict(self._model_tier_counts),
                 "tokens": dict(self._token_totals),
                 "avg_tool_latency_ms": avg_latencies,
             }

@@ -98,6 +98,9 @@ class StructuredJsonFormatter(logging.Formatter):
             "error_type",
             "error_msg",
             "event_author",
+            "model_tier",
+            "selected_model",
+            "model_escalated",
         ):
             val = getattr(record, extra_key, None)
             if val is not None:

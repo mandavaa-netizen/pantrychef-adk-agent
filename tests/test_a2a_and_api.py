@@ -1,4 +1,4 @@
-"""Tests for A2A protocol server (AgentCard discovery) and FastAPI REST API."""
+"""Tests for A2A protocol server (AgentCard discovery) and FastAPI REST API + HITL /v1/confirm."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from pantrychef_agent.app_factory import build_runtime
 from pantrychef_agent.config import PantryChefSettings
 
 
-def test_fastapi_rest_endpoints(tmp_path: Path) -> None:
+def test_fastapi_rest_endpoints_and_hitl_confirm_flow(tmp_path: Path) -> None:
     settings = PantryChefSettings(
         app_name="pantrychef_api_test",
         model_name="synthetic",
@@ -30,8 +30,12 @@ def test_fastapi_rest_endpoints(tmp_path: Path) -> None:
 
         ready = client.get("/readyz")
         assert ready.status_code == 200
-        assert ready.json()["ready"] is True
+        ready_body = ready.json()
+        assert ready_body["ready"] is True
+        assert ready_body["hitl_resumable"] is True
+        assert set(ready_body["model_tiers"].keys()) == {"fast", "standard", "reasoning"}
 
+        # Step 1: Request meal plan -> pauses at HITL checkout confirmation stop
         chat = client.post(
             "/v1/chat",
             json={
@@ -45,11 +49,37 @@ def test_fastapi_rest_endpoints(tmp_path: Path) -> None:
         body = chat.json()
         assert body["plan_approved"] is True
         assert body["refinement_iterations"] >= 2
-        assert "checkout_summary_agent" in body["agents_visited"]
+        assert body["awaiting_human_confirmation"] is True
+        assert body["pending_confirmation"] is not None
+        assert len(body["model_routing_log"]) >= 4
+
+        # Step 2: Approve via POST /v1/confirm -> resumes and completes synthetic order
+        conf = body["pending_confirmation"]
+        confirm_resp = client.post(
+            "/v1/confirm",
+            json={
+                "user_id": "api_chef",
+                "session_id": body["session_id"],
+                "invocation_id": conf["invocation_id"],
+                "confirmation_call_id": conf["confirmation_call_id"],
+                "confirmed": True,
+                "reviewer": "api_human_approver",
+                "note": "Approved over REST",
+            },
+        )
+        assert confirm_resp.status_code == 200
+        resumed = confirm_resp.json()
+        assert resumed["awaiting_human_confirmation"] is False
+        assert resumed["hitl_status"] == "approved"
+        assert resumed["synthetic_order_receipt"]["order_id"].startswith("SYNTH-ORD-")
 
         metrics = client.get("/v1/metrics")
         assert metrics.status_code == 200
-        assert metrics.json()["counts"]["runs"] >= 1
+        m_body = metrics.json()
+        assert m_body["counts"]["runs"] >= 2
+        assert m_body["counts"]["hitl_pauses"] >= 1
+        assert m_body["counts"]["hitl_approvals"] >= 1
+        assert len(m_body["model_calls_by_tier"]) >= 2
 
 
 def test_a2a_agent_card_discovery(tmp_path: Path) -> None:

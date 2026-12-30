@@ -1,10 +1,9 @@
 """Deterministic offline ADK BaseLlm for zero-key demos, CI tests, and evals.
 
-Implements `google.adk.models.base_llm.BaseLlm` so the entire multi-agent
-ADK Runner, ParallelAgent, LoopAgent (including multi-iteration budget critique
-and deterministic escalation), MemoryService, SessionService, ArtifactService,
-Guardrails, OpenTelemetry tracing, and A2A server run end-to-end without
-external network calls or API keys.
+Supports distinct model tier identifiers (`synthetic-fast-lite-v1`,
+`synthetic-standard-flash-v1`, `synthetic-reasoning-pro-v1`) and honors
+runtime `llm_request.model` overrides injected by `StrategicModelRouter`,
+as well as ADK Human-in-the-Loop confirmation pause-and-resume flows.
 """
 
 from __future__ import annotations
@@ -75,9 +74,15 @@ def _latest_user_prompt(llm_request: LlmRequest) -> str:
     return ""
 
 
-def _make_text_response(text: str, prompt_tokens: int = 120) -> LlmResponse:
+def _make_text_response(
+    text: str,
+    *,
+    model_version: str,
+    prompt_tokens: int = 120,
+) -> LlmResponse:
     output_tokens = max(12, len(text.split()) * 2)
     return LlmResponse(
+        model_version=model_version,
         content=types.Content(role="model", parts=[types.Part.from_text(text=text)]),
         usage_metadata=types.GenerateContentResponseUsageMetadata(
             prompt_token_count=prompt_tokens,
@@ -90,9 +95,12 @@ def _make_text_response(text: str, prompt_tokens: int = 120) -> LlmResponse:
 def _make_tool_call_response(
     name: str,
     args: dict[str, Any],
+    *,
+    model_version: str,
     prompt_tokens: int = 110,
 ) -> LlmResponse:
     return LlmResponse(
+        model_version=model_version,
         content=types.Content(
             role="model",
             parts=[types.Part(function_call=types.FunctionCall(name=name, args=args))],
@@ -106,9 +114,10 @@ def _make_tool_call_response(
 
 
 class SyntheticDemoLlm(BaseLlm):
-    """Deterministic local LLM simulating PantryChef's specialist agents."""
+    """Deterministic local LLM supporting multi-tier model routing and HITL stops."""
 
-    model: str = "synthetic-pantrychef-v1"
+    model: str = "synthetic-standard-flash-v1"
+    tier: str = "standard"
 
     @classmethod
     def supported_models(cls) -> list[str]:
@@ -119,6 +128,7 @@ class SyntheticDemoLlm(BaseLlm):
         llm_request: LlmRequest,
         stream: bool = False,
     ) -> AsyncGenerator[LlmResponse, None]:
+        active_model = str(llm_request.model or self.model)
         sys_inst = _extract_system_instruction(llm_request)
         latest_fr = _latest_tool_responses(llm_request)
         all_fr = _all_tool_responses(llm_request)
@@ -126,27 +136,33 @@ class SyntheticDemoLlm(BaseLlm):
 
         # Dispatch based on the active specialist agent's system instruction
         if "You are the Recipe Scout specialist" in sys_inst:
-            yield self._handle_recipe_scout(latest_fr)
+            yield self._handle_recipe_scout(latest_fr, active_model)
             return
         if "You are the Store Deals specialist" in sys_inst:
-            yield self._handle_store_deals(latest_fr)
+            yield self._handle_store_deals(latest_fr, active_model)
             return
         if "You are the Meal Plan Drafter" in sys_inst:
-            yield self._handle_drafter(sys_inst)
+            yield self._handle_drafter(sys_inst, active_model)
             return
         if "You are the Plan Auditor" in sys_inst:
-            yield self._handle_auditor(sys_inst, latest_fr)
+            yield self._handle_auditor(sys_inst, latest_fr, active_model)
             return
         if "You are the Checkout & Meal Prep Summarizer" in sys_inst:
-            yield self._handle_checkout(sys_inst, latest_fr, all_fr)
+            yield self._handle_checkout(sys_inst, latest_fr, all_fr, active_model)
             return
 
         # Default: Root Coordinator (`pantrychef_concierge`)
-        yield self._handle_coordinator(user_text, latest_fr)
+        yield self._handle_coordinator(user_text, latest_fr, active_model)
 
-    def _handle_recipe_scout(self, latest_fr: list[types.FunctionResponse]) -> LlmResponse:
+    def _handle_recipe_scout(
+        self,
+        latest_fr: list[types.FunctionResponse],
+        model_version: str,
+    ) -> LlmResponse:
         if not latest_fr:
-            return _make_tool_call_response("search_recipes", {"limit": 6})
+            return _make_tool_call_response(
+                "search_recipes", {"limit": 6}, model_version=model_version
+            )
 
         payload = dict(latest_fr[-1].response or {})
         recipes = payload.get("data", {}).get("recipes", [])
@@ -157,11 +173,17 @@ class SyntheticDemoLlm(BaseLlm):
                 f"${rec['estimated_cost_usd']:.2f}, {rec['macros_per_serving']['protein_g']}g protein, "
                 f"expiring_matches={rec['expiring_matches']})"
             )
-        return _make_text_response("\n".join(lines))
+        return _make_text_response("\n".join(lines), model_version=model_version)
 
-    def _handle_store_deals(self, latest_fr: list[types.FunctionResponse]) -> LlmResponse:
+    def _handle_store_deals(
+        self,
+        latest_fr: list[types.FunctionResponse],
+        model_version: str,
+    ) -> LlmResponse:
         if not latest_fr:
-            return _make_tool_call_response("get_weekly_store_deals", {"min_discount_pct": 10})
+            return _make_tool_call_response(
+                "get_weekly_store_deals", {"min_discount_pct": 10}, model_version=model_version
+            )
 
         payload = dict(latest_fr[-1].response or {})
         deals = payload.get("data", {}).get("deals", [])
@@ -171,9 +193,9 @@ class SyntheticDemoLlm(BaseLlm):
                 f"- {deal['store_name']}: {deal['ingredient']} at "
                 f"${deal['effective_price_usd']:.2f}/{deal['unit']} ({deal['promo_discount_pct']}% off)"
             )
-        return _make_text_response("\n".join(lines))
+        return _make_text_response("\n".join(lines), model_version=model_version)
 
-    def _handle_drafter(self, sys_inst: str) -> LlmResponse:
+    def _handle_drafter(self, sys_inst: str, model_version: str) -> LlmResponse:
         lower_inst = sys_inst.lower()
         is_first_iteration = "first iteration —" in lower_inst
         has_dietary_restriction = (
@@ -187,9 +209,6 @@ class SyntheticDemoLlm(BaseLlm):
         )
         blocks_soy = "soy" in lower_inst
 
-        # On iteration 1 with an unconstrained omnivore profile, draft a plan containing
-        # premium rec_007 (Truffle Salmon Risotto) so the deterministic Plan Auditor
-        # triggers a genuine critique-and-refine LoopAgent iteration when over budget!
         if is_first_iteration and not has_dietary_restriction and not blocks_fish_or_dairy:
             plan = (
                 "Draft 2-Day Synthetic Meal Plan (Iteration 1 — includes premium dinner):\n"
@@ -200,16 +219,9 @@ class SyntheticDemoLlm(BaseLlm):
                 "- Day 2 Lunch: rec_004 (Lemon Herb Grilled Chicken & Quinoa Salad)\n"
                 "- Day 2 Dinner: rec_005 (Smoky Red Lentil & Spinach Stew)"
             )
-            return _make_text_response(plan)
+            return _make_text_response(plan, model_version=model_version)
 
-        # Refined / compliant plan (all vegan/vegetarian/allergen-safe & high pantry reuse)
-        if blocks_soy or has_dietary_restriction:
-            breakfast_1 = "rec_010"
-            dinner_2 = "rec_009"
-        else:
-            breakfast_1 = "rec_002"
-            dinner_2 = "rec_009"
-
+        breakfast_1 = "rec_010" if (blocks_soy or has_dietary_restriction) else "rec_002"
         plan = (
             "Draft 2-Day Synthetic Meal Plan (Budget & Allergen Optimized):\n"
             f"- Day 1 Breakfast: {breakfast_1}\n"
@@ -217,14 +229,15 @@ class SyntheticDemoLlm(BaseLlm):
             "- Day 1 Dinner: rec_005 (Smoky Red Lentil & Spinach Stew)\n"
             "- Day 2 Breakfast: rec_010 (Warm Cinnamon Apple & Pumpkin Seed Oatmeal)\n"
             "- Day 2 Lunch: rec_003 (Mediterranean Chickpea & Spinach Power Bowl)\n"
-            f"- Day 2 Dinner: {dinner_2} (Black Bean & Sweet Potato Skillet)"
+            "- Day 2 Dinner: rec_009 (Black Bean & Sweet Potato Skillet)"
         )
-        return _make_text_response(plan)
+        return _make_text_response(plan, model_version=model_version)
 
     def _handle_auditor(
         self,
         sys_inst: str,
         latest_fr: list[types.FunctionResponse],
+        model_version: str,
     ) -> LlmResponse:
         if not latest_fr:
             draft_section = sys_inst.split("Review the current draft plan:")[-1]
@@ -239,6 +252,7 @@ class SyntheticDemoLlm(BaseLlm):
             return _make_tool_call_response(
                 "audit_meal_plan",
                 {"recipe_ids": recipe_ids[:6], "days": 2},
+                model_version=model_version,
             )
 
         last = latest_fr[-1]
@@ -255,16 +269,19 @@ class SyntheticDemoLlm(BaseLlm):
                             f"{audit.get('avg_daily_protein_g', 0)}g/day protein, zero allergen violations."
                         )
                     },
+                    model_version=model_version,
                 )
             recs = audit.get(
                 "recommendations", ["Swap expensive recipes for budget-friendly options."]
             )
             return _make_text_response(
-                "Audit FAILED — revise draft before approval:\n- " + "\n- ".join(recs)
+                "Audit FAILED — revise draft before approval:\n- " + "\n- ".join(recs),
+                model_version=model_version,
             )
 
         return _make_text_response(
-            "Meal plan deterministically approved and escalated to checkout summary."
+            "Meal plan deterministically approved and escalated to checkout summary.",
+            model_version=model_version,
         )
 
     def _handle_checkout(
@@ -272,6 +289,7 @@ class SyntheticDemoLlm(BaseLlm):
         sys_inst: str,
         latest_fr: list[types.FunctionResponse],
         all_fr: dict[str, dict[str, Any]],
+        model_version: str,
     ) -> LlmResponse:
         recipe_ids = _RECIPE_ID_RE.findall(sys_inst) or [
             "rec_010",
@@ -285,6 +303,7 @@ class SyntheticDemoLlm(BaseLlm):
             return _make_tool_call_response(
                 "optimize_grocery_cart",
                 {"recipe_ids": recipe_ids[:6]},
+                model_version=model_version,
             )
 
         last = latest_fr[-1]
@@ -305,10 +324,26 @@ class SyntheticDemoLlm(BaseLlm):
                     "plan_title": "PantryChef 2-Day Optimized Meal Plan",
                     "markdown_summary": md_summary,
                 },
+                model_version=model_version,
             )
 
+        if last.name == "save_meal_plan_artifact":
+            return _make_tool_call_response(
+                "place_synthetic_grocery_order",
+                {
+                    "delivery_window": "Tomorrow 10:00-12:00",
+                    "notes": "Synthetic PantryChef split-store order",
+                },
+                model_version=model_version,
+            )
+
+        # After place_synthetic_grocery_order resumes with HITL approval or rejection
         cart_data = all_fr.get("optimize_grocery_cart", {}).get("data", {})
-        artifact_data = dict(last.response or {}).get("data", {})
+        artifact_data = all_fr.get("save_meal_plan_artifact", {}).get("data", {})
+        order_resp = dict(last.response or {})
+        order_status = order_resp.get("status")
+        order_data = order_resp.get("data", {})
+
         stores = cart_data.get("stores", {})
         store_lines = []
         for store_name, items in stores.items():
@@ -318,6 +353,20 @@ class SyntheticDemoLlm(BaseLlm):
             )
             store_lines.append(f"- **{store_name}** (${subtotal:.2f}): {names}")
 
+        if order_status == "ok" and order_data.get("order_placed"):
+            receipt = order_data.get("receipt", {})
+            order_section = (
+                f"**Synthetic Order Confirmed (HITL Approved):** `{receipt.get('order_id')}` "
+                f"— ${receipt.get('total_charged_usd', 0):.2f} approved by "
+                f"`{receipt.get('approved_by')}` (window: {receipt.get('delivery_window')})."
+            )
+        else:
+            order_section = (
+                f"**Synthetic Order Cancelled (HITL Rejected):** "
+                f"{order_data.get('reason', 'Human reviewer declined checkout.')} "
+                "Your meal plan and shopping list artifacts remain saved."
+            )
+
         summary = (
             "### PantryChef Optimized 2-Day Meal Plan\n"
             f"- **Approved Recipes:** {', '.join(recipe_ids[:6])}\n"
@@ -326,41 +375,68 @@ class SyntheticDemoLlm(BaseLlm):
             f"(Promo savings: ${cart_data.get('estimated_promo_savings_usd', 0):.2f})\n"
             "#### Split-Store Shopping List\n"
             + ("\n".join(store_lines) if store_lines else "- Everything covered by pantry!")
-            + f"\n\nArtifacts saved: {artifact_data.get('artifacts', [])}"
+            + f"\n\n{order_section}"
+            + f"\nArtifacts saved: {artifact_data.get('artifacts', [])}"
         )
-        return _make_text_response(summary)
+        return _make_text_response(summary, model_version=model_version)
 
     def _handle_coordinator(
         self,
         user_text: str,
         latest_fr: list[types.FunctionResponse],
+        model_version: str,
     ) -> LlmResponse:
         if latest_fr:
             last = latest_fr[-1]
-            data = dict(last.response or {}).get("data", {})
+            resp = dict(last.response or {})
+            data = resp.get("data", {})
             if last.name == "update_user_profile":
                 profile = data.get("profile", {})
                 return _make_text_response(
                     f"Updated your persistent profile: budget=${profile.get('weekly_budget_usd')}, "
                     f"dietary={profile.get('dietary_preferences')}, "
-                    f"allergies={profile.get('allergies')}."
+                    f"allergies={profile.get('allergies')}.",
+                    model_version=model_version,
+                )
+            if last.name == "request_budget_override_approval":
+                if resp.get("status") == "ok" and data.get("updated"):
+                    profile = data.get("profile", {})
+                    return _make_text_response(
+                        f"Human-approved budget override applied: new weekly budget is "
+                        f"${profile.get('weekly_budget_usd')}.",
+                        model_version=model_version,
+                    )
+                return _make_text_response(
+                    f"Budget override was cancelled by human reviewer; weekly budget remains "
+                    f"${data.get('weekly_budget_usd')}.",
+                    model_version=model_version,
                 )
             if last.name == "recall_user_memories":
                 mems = data.get("memories", [])
                 if not mems:
-                    return _make_text_response("No prior memories were found yet for your account.")
+                    return _make_text_response(
+                        "No prior memories were found yet for your account.",
+                        model_version=model_version,
+                    )
                 joined = "; ".join(m["text"] for m in mems[:3])
-                return _make_text_response(f"Recalled from long-term memory: {joined}")
+                return _make_text_response(
+                    f"Recalled from long-term memory: {joined}",
+                    model_version=model_version,
+                )
             if last.name in {"get_pantry_inventory", "scan_expiring_items"}:
-                return _make_text_response(f"Pantry update: {json.dumps(data)}")
+                return _make_text_response(
+                    f"Pantry update: {json.dumps(data)}", model_version=model_version
+                )
             if last.name == "add_or_update_pantry_item":
                 return _make_text_response(
-                    f"Saved pantry item: {data.get('item', {})} (total items: {data.get('total_items')})."
+                    f"Saved pantry item: {data.get('item', {})} (total items: {data.get('total_items')}).",
+                    model_version=model_version,
                 )
-            return _make_text_response(f"Completed `{last.name}`: {json.dumps(data)}")
+            return _make_text_response(
+                f"Completed `{last.name}`: {json.dumps(data)}", model_version=model_version
+            )
 
         lower = user_text.lower()
-        # Check for profile preference updates first if user isn't asking to generate a plan yet
         wants_plan = any(
             kw in lower
             for kw in (
@@ -372,10 +448,22 @@ class SyntheticDemoLlm(BaseLlm):
                 "menu",
             )
         )
+        wants_budget_override = any(
+            kw in lower for kw in ("override budget", "raise my budget", "increase my budget")
+        )
         wants_profile_update = any(
             kw in lower
             for kw in ("allergic", "allergy", "budget", "vegetarian", "vegan", "gluten-free")
         )
+
+        if wants_budget_override:
+            budget_match = _BUDGET_RE.search(user_text)
+            proposed = float(budget_match.group(1)) if budget_match else 150.0
+            return _make_tool_call_response(
+                "request_budget_override_approval",
+                {"proposed_budget_usd": proposed, "reason": "User requested high budget cap"},
+                model_version=model_version,
+            )
 
         if wants_profile_update and not wants_plan:
             args: dict[str, Any] = {}
@@ -391,22 +479,28 @@ class SyntheticDemoLlm(BaseLlm):
             if dietary:
                 args["dietary_preferences"] = dietary
             if args:
-                return _make_tool_call_response("update_user_profile", args)
+                return _make_tool_call_response(
+                    "update_user_profile", args, model_version=model_version
+                )
 
         if wants_plan:
             return _make_tool_call_response(
                 "transfer_to_agent",
                 {"agent_name": "meal_plan_pipeline"},
+                model_version=model_version,
             )
 
         if any(kw in lower for kw in ("remember", "recall", "past preference", "previous session")):
             return _make_tool_call_response(
                 "recall_user_memories",
                 {"query": user_text},
+                model_version=model_version,
             )
 
         if "expir" in lower:
-            return _make_tool_call_response("scan_expiring_items", {"within_days": 3})
+            return _make_tool_call_response(
+                "scan_expiring_items", {"within_days": 3}, model_version=model_version
+            )
 
         if "add" in lower and "pantry" in lower:
             return _make_tool_call_response(
@@ -418,13 +512,15 @@ class SyntheticDemoLlm(BaseLlm):
                     "category": "produce",
                     "days_until_expiry": 4,
                 },
+                model_version=model_version,
             )
 
         if "pantry" in lower or "inventory" in lower:
-            return _make_tool_call_response("get_pantry_inventory", {})
+            return _make_tool_call_response("get_pantry_inventory", {}, model_version=model_version)
 
         return _make_text_response(
             "Hello! I am PantryChef, your synthetic meal-planning concierge. Ask me to scan "
             "expiring pantry items, save dietary/allergy preferences, recall prior sessions, or "
-            "generate a budget-optimized multi-day meal plan."
+            "generate a budget-optimized multi-day meal plan.",
+            model_version=model_version,
         )

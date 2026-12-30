@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 class ToolEnvelope(BaseModel):
     """Consistent response contract returned by every PantryChef tool."""
 
-    status: Literal["ok", "error", "blocked"]
+    status: Literal["ok", "error", "blocked", "pending_confirmation", "cancelled"]
     tool: str
     data: dict[str, Any] = Field(default_factory=dict)
     error: str | None = None
